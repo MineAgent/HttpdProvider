@@ -15,10 +15,10 @@ import org.apache.logging.log4j.Logger;
  * <p>There is deliberately no platform specific code: the title is written through
  * {@link Window#setTitle(String)} (see {@code WindowTitleMixin}), which is the single place every
  * title change goes through, including Minecraft's own {@code updateTitle()} after joining or
- * leaving a world. The native window backend behind that call is GLFW on Minecraft 26.2 and SDL on
- * 26.3, so reading the native title is left out entirely - the mixin is backend neutral. The
- * suffix is applied once at startup by {@link #refresh()} so the very first title - the one the
- * window is created with - carries it as well.</p>
+ * leaving a world. The native backend is GLFW in 26.2 and SDL in 26.3, so the native title is never
+ * read and the mixin stays backend neutral. The suffix is applied once at startup by
+ * {@link #refresh()} so the very first title -
+ * the one the window is created with - carries it as well.</p>
  *
  * <p>When the port could not be bound (a second instance), {@link HttpdProvider#isRunning()} is
  * false and the title is left completely alone.</p>
@@ -54,7 +54,7 @@ public final class WindowTitle {
 	 * <p>The client entrypoints run inside {@code Minecraft}'s constructor, before the window is
 	 * created, so this cannot touch the title directly: {@link Minecraft#execute} queues it for the
 	 * render thread, where it runs on the first tick with the window up. Window title changes have
-	 * to happen on that thread for both the GLFW (26.2) and SDL (26.3) backends.</p>
+	 * to happen on that thread regardless of the window backend.</p>
 	 */
 	static void refresh() {
 		Minecraft minecraft = Minecraft.getInstance();

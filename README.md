@@ -40,9 +40,9 @@ Minecraft* 26.2 / 26.3 - 3420
 
 实现上**没有任何平台分支**，也不需要 Fabric API：
 
-* 写标题只依赖 Minecraft 的 `Window#setTitle`；窗口后端在 26.2 是 GLFW、26.3 是 SDL，
-  两种后端都走同一个 Java 方法，所以代码里没有 `glfwSetWindowTitle` 或 SDL 调用，也没有
-  `user32!SetWindowText`、X11/Wayland 分支。
+* 写标题只依赖 Minecraft 的 `Window#setTitle`；26.2 的窗口后端是 GLFW，26.3 是 SDL，所有标题
+  设置都走同一个 Java 方法，所以代码里既没有 GLFW/SDL 调用，也没有 `user32!SetWindowText`、
+  X11/Wayland 分支。读取原生窗口标题则因两代后端不同而完全不使用，日志只记录后缀已应用。
 * 光调用一次不够：Minecraft 每次进出世界都会重新算一遍标题（`Minecraft#updateTitle` → `Window#setTitle`），
   会把后缀盖掉。所以用一个 Mixin（`com.example.httpd.mixin.WindowTitleMixin`，
   Mixin 由 Fabric Loader 自带）在 `Window#setTitle` 的参数上做一次改写：**所有**标题设置都从这里过，
@@ -66,10 +66,10 @@ API 只有两个类：`com.example.httpd.HttpdProvider`（注册入口 + `HttpdP
 ```bash
 git clone https://github.com/MineAgent/HttpdProvider
 cd HttpdProvider && ./gradlew build
-# -> build/libs/httpdprovider-1.2.1.jar
+# -> build/libs/httpdprovider-1.2.2.jar
 ```
 
-把 `httpdprovider-1.2.1.jar` 复制进你的仓库（惯例是 `libs/`），作为 **`compileOnly`** 依赖 ——
+把 `httpdprovider-1.2.2.jar` 复制进你的仓库（惯例是 `libs/`），作为 **`compileOnly`** 依赖 ——
 不要把 provider 打进你的 jar，Fabric Loader 会从 `.minecraft/mods/` 加载真正的那一份。
 
 ### 2. build.gradle
@@ -85,7 +85,7 @@ dependencies {
     implementation "net.fabricmc:fabric-loader:0.20.1"
 
     // provider 的 API, 只编译时用
-    compileOnly files('libs/httpdprovider-1.2.1.jar')
+    compileOnly files('libs/httpdprovider-1.2.2.jar')
 }
 ```
 
@@ -323,9 +323,10 @@ MARK still alive after 3 s - the JVM was not ended for us          ← 没有强
 ## 构建 / 安装
 
 需要 JDK 25（Minecraft 26.2 / 26.3 要求）。26.1 起官方代码不再混淆，所以 Loom 不需要 mappings 配置。
+构建仍以 26.3 为编译目标，生成的 jar 同时支持 26.2 和 26.3。
 
 ```bash
-./gradlew build      # 产物: build/libs/httpdprovider-1.2.1.jar
+./gradlew build      # 产物: build/libs/httpdprovider-1.2.2.jar
 ```
 
 把 jar 放进 `.minecraft/mods/`，再放上要用的模组（mcctl / AdvancedInfoFetcher / Craft Command）。
@@ -339,8 +340,10 @@ MARK still alive after 3 s - the JVM was not ended for us          ← 没有强
 [00:20:18] [Render thread/INFO]: window title now carries the " - 3420" suffix
 ```
 
-最后一行是 1.1.0 加的；1.2.1 起不再读原生窗口标题（26.2 的 GLFW 和 26.3 的 SDL 读取方式不同），
-只记录后缀已经应用。
+最后一行是 1.1.0 加的；1.2.1 起不再读原生窗口标题，只记录后缀已经应用。
+
+恢复双版本支持后，在与其余模组同装的隔离集成测试中，Minecraft 26.2 与 26.3 的窗口标题都带上了
+` - 3420`，`GET /` 索引及 `/aif`、`/bt`、`/ctl`、`/evt`、`/ka`、`/op` 的注册均正常。
 
 ### 日志去哪了
 
@@ -349,6 +352,11 @@ provider 用游戏自带的 log4j2（`LogManager.getLogger("httpd")`；log4j-api
 `logs/latest.log`**。1.1.0 及以前用的是 `java.util.logging`：它的默认 handler 只写 stderr，又不经过
 log4j，于是控制台和 latest.log 里都看不到"到底注册了哪几个前缀"——排查"模组挂上没有"时很别扭，
 1.1.1 换掉了。
+
+其余模组现在也统一了：mcctl、AdvancedInfoFetcher、MGBaritoneConnector、NoAutoPause，以及
+cmdCraft / KillAura 的 HTTP 端点，都已从 `java.util.logging` 换成 log4j2 / slf4j；`WARNING`
+对应 `warn`，`FINE` 对应 `debug`，所以这些警告也会进控制台和 `logs/latest.log`（`debug` 仍受
+Minecraft 根 logger 的 INFO 级别限制，默认不显示）。
 
 mcctl、AdvancedInfoFetcher 和 Craft Command 都通过 `fabric.mod.json` 的 `depends` 依赖本模组
 （`httpdprovider >= 1.0`），只装它们、不装本模组时 Fabric Loader 会直接报缺少依赖。
@@ -362,7 +370,7 @@ src/main/java/com/example/httpd/
   PathHandler.java        模组实现的接口 (exchange, 去掉前缀的子路径)
   ClientExitWatcher.java  守候渲染线程, 客户端退出后停掉自己的服务 (不结束 JVM, 不掩盖别人的线程)
   ProviderThreads.java    核对"还活着的非 daemon 线程里有没有自己的" (无 Minecraft 依赖)
-  WindowTitle.java        窗口标题后缀 (GLFW, 无平台分支) + 启动后刷一次标题
+  WindowTitle.java        窗口标题后缀 (只经 Window#setTitle, 后端无关) + 启动后刷一次标题
   mixin/WindowTitleMixin.java  Window#setTitle 的参数改写 (标题每次变化都带上后缀)
 src/main/resources/
   fabric.mod.json         模组元数据 (entrypoints / mixins / depends)
@@ -406,6 +414,7 @@ java -cp "/tmp/httpd-verify:$LOG4J_API" VerifyExitWatcher foreign
 
 ## 版本
 
+* **1.2.2** — 重新验证并记录 Minecraft 26.2 / 26.3 同装集成结果；行为与依赖范围不变。
 * **1.2.1** — 26.3 兼容：标题后缀只依赖 `Window#setTitle`，不再读取原生窗口标题（26.2 是 GLFW，26.3 是 SDL），
   因而同一个 jar 在 26.2 / 26.3 都能加载；`minecraft` 依赖放宽到 `>=26.2 <26.4`。
 * **1.2.0** — 只做分内的事：退出时**不再 `System.exit(0)`**，也删掉了那个只为它服务的 `shuttingDown`
