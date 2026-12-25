@@ -53,7 +53,7 @@ public final class VerifyExit {
 	public static void main(String[] args) throws Exception {
 		Map<String, Boolean> before = daemonByName();
 
-		// 1. mount a probe prefix exactly like a client mod does (register starts the server)
+		// 1. mount a probe prefix exactly like a client mod does (registration does not start)
 		HttpdProvider.register("/probe", "VerifyExit probe",
 				List.of(new HttpdProvider.Endpoint("GET", "/probe/", "probe")),
 				(exchange, path) -> {
@@ -65,9 +65,12 @@ public final class VerifyExit {
 					}
 				});
 
+		check("registering a prefix does not start the server",
+				!HttpdProvider.isRunning() && awaitThread("HTTP-Dispatcher", 100) == null, "");
+		check("explicit start() brings the server up", HttpdProvider.start(), "");
 		Thread dispatcher = awaitThread("HTTP-Dispatcher", 2000);
-		check("registering a prefix started the server and the JDK left a non-daemon"
-						+ " 'HTTP-Dispatcher' thread behind (the hazard is real)",
+		check("starting the server left a non-daemon 'HTTP-Dispatcher' thread behind"
+						+ " (the hazard is real)",
 				dispatcher != null && !dispatcher.isDaemon(),
 				"found=" + (dispatcher != null)
 						+ (dispatcher == null ? "" : " daemon=" + dispatcher.isDaemon()));

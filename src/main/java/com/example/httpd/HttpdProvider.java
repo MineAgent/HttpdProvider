@@ -20,32 +20,48 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Shared HTTP server bound to {@code 127.0.0.1:3420}.
+ * Shared HTTP server bound to {@code 127.0.0.1}, by default on port {@code 3420}.
  *
  * <p>Client mods register a path prefix ({@code /ctl} for mcctl, {@code /aif} for
  * AdvancedInfoFetcher, ...) and serve everything below it; {@code GET /} lists what is mounted
- * right now. The provider also owns the clean shutdown of its own server: when the client thread
+ * right now. Registration only records the handler; it never starts the server on its own. The
+ * player starts listening from the MineAgent screen in Options, or a launch argument asks for it
+ * at startup. The provider also owns the clean shutdown of its own server: when the client thread
  * exits, {@link ClientExitWatcher} stops it, so the non-daemon {@code HTTP-Dispatcher} thread cannot
  * keep the JVM alive. It does not end the JVM - other mods' non-daemon threads are their bug, and
  * Minecraft's post-main watchdog keeps reporting them.</p>
  *
- * <p>Registration is order independent: the server is started lazily by {@link #register} as well
- * as by the mod's own entrypoint, so it does not matter which mod's entrypoint runs first.</p>
+ * <p>Registrations are kept while the server is stopped. Starting or switching ports mounts every
+ * prefix registered so far, and registering while the server is running mounts the new prefix
+ * immediately, so entrypoint order does not matter.</p>
  *
  * <p>Requests are matched on path boundaries: {@code /aif} owns {@code /aif} and everything below
  * it, but not {@code /aifinfo}.</p>
  */
 public final class HttpdProvider {
 	public static final String HOST = "127.0.0.1";
+	/** Default port. The port in use can differ; see {@link #port()} and {@link #listeningPort()}. */
 	public static final int PORT = 3420;
 
+	private static final int MIN_PORT = 1;
+	private static final int MAX_PORT = 65535;
 	private static final Logger LOG = LogManager.getLogger("httpd");
 
 	private static final Map<String, Registration> REGISTRATIONS = new TreeMap<>();
 
+	/** The selected port: used by {@link #start()} and shown in the MineAgent screen. */
+	private static int port = PORT;
+	/** The port the running server is bound to, or -1 while stopped. */
+	private static int activePort = -1;
 	private static HttpServer server;
 	private static ExecutorService pool;
-	private static boolean failed;
+	private static String lastError;
+	private static Runnable refreshTitle = () -> {};
+
+	// Keep the standalone HTTP service independent of Minecraft classes.
+	static synchronized void setTitleRefresh(Runnable refresh) {
+		refreshTitle = Objects.requireNonNull(refresh);
+	}
 
 	private HttpdProvider() {
 	}
@@ -64,8 +80,9 @@ public final class HttpdProvider {
 	}
 
 	/**
-	 * Registers everything below {@code prefix} (for example {@code /ctl}). Starting the server on
-	 * first use keeps the mods independent of entrypoint order.
+	 * Registers everything below {@code prefix} (for example {@code /ctl}). Registration does not
+	 * start the server; if it is already running the prefix is mounted right away, otherwise it is
+	 * mounted the next time {@link #start()} succeeds.
 	 *
 	 * @param prefix    path prefix, with or without a trailing slash
 	 * @param name      human readable owner shown in the {@code GET /} index
@@ -78,61 +95,175 @@ public final class HttpdProvider {
 		Objects.requireNonNull(handler, "handler");
 		String normalized = normalize(prefix);
 
-		if (!start()) {
-			return;
-		}
-
 		Registration registration = new Registration(normalized, name, List.copyOf(endpoints), handler);
 		REGISTRATIONS.put(normalized, registration);
-		server.createContext(normalized, exchange -> dispatch(registration, exchange));
-		LOG.info("registered " + normalized + " (" + name + ")");
+		if (server != null) {
+			server.createContext(normalized, exchange -> dispatch(registration, exchange));
+		}
+		LOG.info("registered " + normalized + " (" + name + ")"
+				+ (server == null ? " - not listening yet" : ""));
 	}
 
 	/**
-	 * Starts the server if it is not running yet (idempotent). Called by the mod entrypoint and by
-	 * {@link #register}.
+	 * Starts the server on the selected port if it is not running yet (idempotent). Never called
+	 * implicitly by {@link #register}; the MineAgent screen and the launch argument call it
+	 * explicitly.
 	 *
 	 * @return true when the server is listening; false when the port could not be bound (logged)
 	 */
 	public static synchronized boolean start() {
-		if (server != null) {
-			return true;
-		}
-		if (failed) {
-			return false;
-		}
-		try {
-			server = HttpServer.create(new InetSocketAddress(HOST, PORT), 16);
-			server.createContext("/", HttpdProvider::handleIndex);
-			pool = Executors.newFixedThreadPool(2, runnable -> {
-				Thread thread = new Thread(runnable, "httpd-http");
-				thread.setDaemon(true);
-				return thread;
-			});
-			server.setExecutor(pool);
-			server.start();
-			LOG.info("MGHttpdProvider listening on http://" + HOST + ":" + PORT);
-			return true;
-		} catch (IOException e) {
-			server = null;
-			failed = true;
-			LOG.error("MGHttpdProvider could not bind to " + HOST + ":" + PORT
-					+ " - is another instance already running?", e);
-			return false;
-		}
+		return start(port);
 	}
 
 	/**
-	 * @return true while the server is listening on {@link #HOST}:{@link #PORT}. False before
-	 *         {@link #start()}, after a failed bind, and after {@link #stop()}. See
-	 *         {@code WindowTitle}, which only appends the port to the window title while this holds.
+	 * Starts the server, or switches a running server, to {@code requestedPort}. When no server is
+	 * running this port becomes the selected port even if binding fails, so the player can retry or
+	 * change it. When a server is already running, a failed switch leaves the old listener and the
+	 * selected port untouched.
+	 *
+	 * @return true when the server is listening on {@code requestedPort}
+	 */
+	public static synchronized boolean start(int requestedPort) {
+		if (!isValidPort(requestedPort)) {
+			lastError = "端口必须在 " + MIN_PORT + " 到 " + MAX_PORT + " 之间";
+			return false;
+		}
+		if (server != null) {
+			if (activePort == requestedPort) {
+				lastError = null;
+				return true;
+			}
+			return rebind(requestedPort);
+		}
+
+		port = requestedPort;
+		return bindFresh();
+	}
+
+	/**
+	 * Selects a port. While stopped this only changes the port used by the next {@link #start()};
+	 * while listening it is switched immediately. A failed switch keeps the old port and listener.
+	 *
+	 * @return true when the port was selected (and, if listening, the switch succeeded)
+	 */
+	public static synchronized boolean setPort(int newPort) {
+		if (!isValidPort(newPort)) {
+			lastError = "端口必须在 " + MIN_PORT + " 到 " + MAX_PORT + " 之间";
+			return false;
+		}
+		if (server == null) {
+			port = newPort;
+			lastError = null;
+			return true;
+		}
+		if (activePort == newPort) {
+			port = newPort;
+			lastError = null;
+			return true;
+		}
+		return rebind(newPort);
+	}
+
+	/**
+	 * @return true while the server is listening on {@link #HOST}:{@link #listeningPort()}
 	 */
 	public static synchronized boolean isRunning() {
 		return server != null;
 	}
 
-	/** Stops the server and its worker pool (idempotent). */
+	/** @return the selected port, used by the next {@link #start()} */
+	public static synchronized int port() {
+		return port;
+	}
+
+	/**
+	 * @return the port the server is actually bound to, or {@code -1} while not listening. This is
+	 *         the value clients should use; {@link #PORT} remains the default for compatibility.
+	 */
+	public static synchronized int listeningPort() {
+		return server == null ? -1 : activePort;
+	}
+
+	/** @return the reason of the last failed start/switch, or null when there is none */
+	public static synchronized String lastError() {
+		return lastError;
+	}
+
+	/** Stops the server and its worker pool (idempotent). Registrations and the selected port stay. */
 	public static synchronized void stop() {
+		lastError = null;
+		if (server == null) return;
+		LOG.info("MGHttpdProvider stopped listening on http://" + HOST + ":" + activePort);
+		closeRunning();
+		activePort = -1;
+		refreshTitle.run();
+	}
+
+	private static boolean bindFresh() {
+		try {
+			HttpServer candidate = createBoundServer(port);
+			ExecutorService candidatePool = newPool();
+			candidate.setExecutor(candidatePool);
+			candidate.start();
+			server = candidate;
+			pool = candidatePool;
+			activePort = port;
+			lastError = null;
+			LOG.info("MGHttpdProvider listening on http://" + HOST + ":" + activePort);
+			refreshTitle.run();
+			return true;
+		} catch (IOException e) {
+			lastError = "端口 " + port + " 无法监听（可能已被占用）";
+			LOG.error("MGHttpdProvider could not bind to " + HOST + ":" + port
+					+ " - is another instance already running?", e);
+			return false;
+		}
+	}
+
+	private static boolean rebind(int newPort) {
+		try {
+			HttpServer candidate = createBoundServer(newPort);
+			ExecutorService candidatePool = newPool();
+			candidate.setExecutor(candidatePool);
+			candidate.start();
+			int oldPort = activePort;
+			closeRunning();
+			server = candidate;
+			pool = candidatePool;
+			activePort = newPort;
+			port = newPort;
+			lastError = null;
+			LOG.info("MGHttpdProvider switched from " + HOST + ":" + oldPort + " to http://"
+					+ HOST + ":" + activePort);
+			refreshTitle.run();
+			return true;
+		} catch (IOException e) {
+			lastError = "端口 " + newPort + " 无法监听（可能已被占用）";
+			LOG.error("MGHttpdProvider could not bind to " + HOST + ":" + newPort
+					+ " - keeping the current listener", e);
+			return false;
+		}
+	}
+
+	private static HttpServer createBoundServer(int bindPort) throws IOException {
+		HttpServer created = HttpServer.create(new InetSocketAddress(HOST, bindPort), 16);
+		created.createContext("/", HttpdProvider::handleIndex);
+		for (Registration registration : REGISTRATIONS.values()) {
+			created.createContext(registration.prefix(),
+					exchange -> dispatch(registration, exchange));
+		}
+		return created;
+	}
+
+	private static ExecutorService newPool() {
+		return Executors.newFixedThreadPool(2, runnable -> {
+			Thread thread = new Thread(runnable, "httpd-http");
+			thread.setDaemon(true);
+			return thread;
+		});
+	}
+
+	private static void closeRunning() {
 		if (server != null) {
 			server.stop(0);
 			server = null;
@@ -141,6 +272,10 @@ public final class HttpdProvider {
 			pool.shutdownNow();
 			pool = null;
 		}
+	}
+
+	private static boolean isValidPort(int value) {
+		return value >= MIN_PORT && value <= MAX_PORT;
 	}
 
 	private static String normalize(String prefix) {
@@ -229,7 +364,7 @@ public final class HttpdProvider {
 	private static synchronized String index() {
 		StringBuilder out = new StringBuilder();
 		out.append("MGHttpdProvider — Minecraft 客户端 HTTP 服务 (Fabric, Minecraft 26.2 / 26.3)\n")
-				.append("监听地址: http://").append(HOST).append(':').append(PORT).append("\n\n")
+				.append("监听地址: http://").append(HOST).append(':').append(listeningPort()).append("\n\n")
 				.append("  GET  /                         ").append("本说明 (当前可用的 endpoint 列表)\n");
 
 		if (REGISTRATIONS.isEmpty()) {

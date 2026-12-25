@@ -4,7 +4,9 @@
 	"package": "com.example.httpd.mixin",
 	"compatibilityLevel": "JAVA_25",
 	"client": [
-		"WindowTitleMixin"
+		"WindowTitleMixin",
+		"OnlineOptionsScreenMixin",
+		"WorldOptionsScreenMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

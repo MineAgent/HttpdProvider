@@ -1,6 +1,6 @@
 # MGHttpdProvider — Minecraft 客户端共享 HTTP 服务（Fabric / Minecraft 26.2 / 26.3）
 
-在 `127.0.0.1:3420` 上起**一个** HTTP 服务，供多个客户端模组挂载各自的路径前缀：
+提供 MineAgent 共享设置主页和本机 HTTP 服务（`127.0.0.1`，默认端口 `3420`）。**游戏启动后默认不监听**：在「选项 → 在线选项... → MineAgent... → HTTP 服务」里手动开始，或者加 `--httpd-port=<端口>` 让本次启动自动监听。26.2 单人世界从「世界选项」进入。其他模组的设置页无需开启 HTTP 即可使用。
 
 | 前缀 | 模组 | 内容 |
 | --- | --- | --- |
@@ -26,17 +26,51 @@ POST :3420/op/        执行一条容器操作命令（合成/背包/熔炉/箱�
 curl http://127.0.0.1:3420/
 ```
 
-## 窗口标题里的端口（1.1.0）
+## 注册 MineAgent 设置页（1.4.0 起）
 
-服务正常起来后，游戏窗口标题会被追加 ` - 3420`：
+在客户端入口 `onInitializeClient()` 注册一次。依赖 `httpdprovider >=1.4.0`，只需编译时引用 provider，不用写菜单 Mixin，不需要注册 HTTP 路由。
+
+```java
+import com.example.httpd.MineAgentSettings;
+import net.minecraft.network.chat.Component;
+
+// MySettingsScreen 是你实现的 Screen，构造器接收 Screen parent。
+MineAgentSettings.register("example:settings", Component.literal("我的设置"), MySettingsScreen::new);
+```
+
+`register(String id, Component label, Function<Screen, Screen> factory)` 只登记入口。使用 `modid:path` 形式的唯一 ID；`httpdprovider:http` 保留，非法或重复注册会记录警告并跳过。HTTP 服务固定在首位，其他入口按 ID 排序，重新打开主页可看到新增项。
+
+点击时才在客户端线程调用工厂，传入当前主页。每次创建新页面；子页保存 `parent`，在 `onClose()` 中调用 `minecraft.setScreenAndShow(parent)`，返回按钮也调用 `onClose()`。页面的数据和持久化由各模组管理。工厂失败时主页提示错误，详情见日志。
+
+可选依赖：用 `FabricLoader.getInstance().getModContainer("httpdprovider")` 检查是否安装，并用 Fabric 的 `VersionPredicate.parse(">=1.4.0").test(container.getMetadata().getVersion())` 判断版本（处理 `VersionParsingException`）。通过后再加载引用 `MineAgentSettings` 的独立接入类。不要把旧版 provider 已支持的 HTTP 路由注册也放进这个版本判断。
+
+## 启动、停止与端口（1.3.0）
+
+* **默认不监听**。`HttpdProvider.register(...)` 只登记路径，不再顺便启动服务；游戏每次启动都从「未监听」开始。
+* **选项界面**：在「选项 → 在线选项...」列表最后有 `MineAgent...` 按钮。**26.2 进入单人世界后**，请从「暂停 → 选项 → 世界选项... → MineAgent...」进入，按钮在「行为限制...」旁边。点进去可以看到当前状态和按钮：
+  * 未监听时显示「开始监听」；点击后要求输入一次端口（`1–65535`），确认后按该端口开始监听。端口合法但被占用时留在输入界面用红字提示原因，可以改端口重试或取消。
+  * 监听中只显示「停止监听」，点击后立即关闭端口；再开始监听需要重新输入端口。监听状态和端口都**不持久化**，每次启动游戏都从未监听、默认端口 `3420` 开始。
+  * 端口输入只接受 `1–65535`，不写任何配置文件。
+* **命令行参数**（加在游戏启动参数里，不是 JVM 参数）：
+
+```text
+--httpd-port 4000
+--httpd-port=4000
+```
+
+  带合法参数时，游戏启动即自动监听该端口；它只对本次启动生效，不持久化。参数非法（缺值、非整数、越界）只记一条警告并保持未监听，不会悄悄改用默认端口。指定端口被占用时同样保持未监听，界面和日志会显示原因。
+* **API**：`HttpdProvider.start()` 显式开始监听；`start(int)` 以指定端口开始/切换；`setPort(int)` 在内存中选择端口（监听中立即切换，不持久化）；`stop()` 只停止监听并保留登记和当前会话的端口；`isRunning()`、`port()`（当前会话选中的端口）、`listeningPort()`（实际监听端口，未监听为 `-1`）、`lastError()`。`PORT` 仍是默认值 `3420`，其他模组显示实际端口应使用 `listeningPort()`。
+* 停止后再次开始不需要重启游戏：之前登记的所有前缀会在新服务器上重新挂载。启动后新登记的路径如果服务器已在监听会立即挂载。
+
+## 窗口标题里的端口
+
+监听成功后，游戏窗口标题会被追加当前实际端口，例如 ` - 3420` 或 ` - 4000`：
 
 ```
 Minecraft* 26.2 / 26.3 - 3420
 ```
 
-这样一眼就能看出这个实例是不是**这一个**在提供 `127.0.0.1:3420`：端口被别的实例占着、本模组没起来时，
-标题原样不动（`HttpdProvider.isRunning()` 为 false，`WindowTitle.decorate` 直接返回原字符串）。
-多开时只有真正绑到端口的那一个带后缀，另一个实例看着自己的日志就知道是被占了。
+启动、停止、切换端口都会立即刷新标题：未监听或端口没绑上时标题原样不动（`HttpdProvider.isRunning()` 为 false，`WindowTitle.decorate` 直接返回原字符串）；监听中只有真正绑到端口的那一个实例带后缀。多开时另一个实例看着自己的日志就知道是被占了。
 
 实现上**没有任何平台分支**，也不需要 Fabric API：
 
@@ -46,30 +80,30 @@ Minecraft* 26.2 / 26.3 - 3420
 * 光调用一次不够：Minecraft 每次进出世界都会重新算一遍标题（`Minecraft#updateTitle` → `Window#setTitle`），
   会把后缀盖掉。所以用一个 Mixin（`com.example.httpd.mixin.WindowTitleMixin`，
   Mixin 由 Fabric Loader 自带）在 `Window#setTitle` 的参数上做一次改写：**所有**标题设置都从这里过，
-  后缀不会被覆盖，重复设置也不会叠加（已经以 `" - 3420"` 结尾就不再追加）。
+  后缀不会被覆盖，重复设置也不会叠加（已经以当前 `" - <端口>"` 结尾就不再追加）。
 * 窗口标题在入口点**之前**就算好了，窗口也是用它创建的（入口点跑在 `Minecraft` 构造器里，那时窗口还不存在），
-  所以 `start()` 成功后会把一次 `updateTitle()` 排到渲染线程上（`WindowTitle.refresh()` → `Minecraft#execute`），
-  在第一个 tick、窗口已经有时执行：标题界面就带后缀，不用等进世界。标题操作本来就只能在主线程做，
-  这样也顺带满足了。
+  所以开始监听、停止监听、切换端口后都会把一次 `updateTitle()` 排到渲染线程上（`WindowTitle.refresh()` → `Minecraft#execute`），
+  在第一个 tick、窗口已经有时执行。标题操作本来就只能在主线程做，这样也顺带满足了。
 
 ## 如何接入这个 lib（写自己的模组）
 
-一句话：在自己的 `ClientModInitializer` 里调一次 `HttpdProvider.register(...)`，剩下的（起服务、
-路由、`GET /` 索引、关游戏时的清理）都由 provider 负责。下面是完整步骤。
+一句话：在自己的 `ClientModInitializer` 里调一次 `HttpdProvider.register(...)`，剩下的（路由、
+`GET /` 索引、关游戏时的清理）都由 provider 负责。**开始监听由玩家在 MineAgent 界面或 `--httpd-port` 启动参数决定**，你的模组不需要也不应该自己启动服务。下面是完整步骤。
 
 ### 1. 拿到 API jar
 
-API 只有两个类：`com.example.httpd.HttpdProvider`（注册入口 + `HttpdProvider.Endpoint`）和
-`com.example.httpd.PathHandler`（你要实现的接口）。1.1.0 起 `HttpdProvider.isRunning()` 是 public 的
-（服务是否正在监听；窗口标题那段逻辑用它判断要不要加后缀），注册与路由 API 未变。自己构建 provider：
+HTTP API 包括 `com.example.httpd.HttpdProvider`（注册入口 + `HttpdProvider.Endpoint`）和
+`com.example.httpd.PathHandler`（你要实现的接口）。1.3.0 起注册的语义仍是「登记路径」，但不再自动启动服务；
+`HttpdProvider.isRunning()`、`port()`、`listeningPort()`、`start()`、`setPort()`、`stop()` 可用于查询和显式控制
+（例如检测是否已开始监听）。自己构建 provider：
 
 ```bash
 git clone https://github.com/MineAgent/HttpdProvider
 cd HttpdProvider && ./gradlew build
-# -> build/libs/httpdprovider-1.2.2.jar
+# -> build/libs/httpdprovider-1.4.0.jar
 ```
 
-把 `httpdprovider-1.2.2.jar` 复制进你的仓库（惯例是 `libs/`），作为 **`compileOnly`** 依赖 ——
+把 `httpdprovider-1.4.0.jar` 复制进你的仓库（惯例是 `libs/`），作为 **`compileOnly`** 依赖 ——
 不要把 provider 打进你的 jar，Fabric Loader 会从 `.minecraft/mods/` 加载真正的那一份。
 
 ### 2. build.gradle
@@ -85,7 +119,7 @@ dependencies {
     implementation "net.fabricmc:fabric-loader:0.20.1"
 
     // provider 的 API, 只编译时用
-    compileOnly files('libs/httpdprovider-1.2.2.jar')
+    compileOnly files('libs/httpdprovider-1.4.0.jar')
 }
 ```
 
@@ -99,13 +133,13 @@ dependencies {
 		"fabricloader": ">=0.19.5",
 		"minecraft": ">=26.2 <26.4",
 		"java": ">=25",
-		"httpdprovider": ">=1.0"
+		"httpdprovider": ">=1.4.0"
 	}
 }
 ```
 
 写上 `httpdprovider` 之后，玩家只装你的模组、没装 provider 时 Fabric Loader 会直接报缺少依赖，
-而不是运行到一半才发现没人监听 3420。
+而不是运行到一半才发现没人监听。玩家开始监听后你的前缀就会出现在 `GET /` 里。
 
 ### 4. 入口点里注册一个前缀
 
@@ -133,9 +167,9 @@ public static final List<HttpdProvider.Endpoint> ENDPOINTS = List.of(
 		new HttpdProvider.Endpoint("POST", "/my/", "执行命令 (text/plain, UTF-8)"));
 ```
 
-* 端口是固定的 `127.0.0.1:3420`，不要自己传端口。
-* 注册顺序无关紧要：服务在第一次 `register` 时启动，provider 的入口点也会确保它启动。
-* `register` 时端口被占用（例如开了两个游戏）只会记一条 SEVERE 日志，不会让游戏崩。
+* 端口由玩家决定（默认 `127.0.0.1:3420`），不要自己传端口或写死端口；调用方应读取 `HttpdProvider.listeningPort()` 或界面/日志里的实际端口。
+* 注册顺序无关紧要：服务启动时会把已登记的前缀全部挂载；启动后再 `register` 也会立即挂载。**`register` 本身不会启动服务。**
+* 端口被占用（例如开了两个游戏）只会在开始监听时记一条错误日志并在 MineAgent 界面显示原因，不会让游戏崩；已登记的前缀保留，玩家重新点「开始监听」输入其它端口或释放端口后可重试。
 
 ### 5. 实现 PathHandler
 
@@ -206,7 +240,7 @@ String body = result.get(3, TimeUnit.SECONDS);       // HTTP 线程阻塞等待
 
 ### 7. 不要自己起服务，也不要把非 daemon 线程留给别人
 
-* 服务只有 3420 这一份，由 provider 启动；你自己 `new HttpServer` 只会端口冲突。
+* 服务只有一份，由 provider 在玩家开始监听或 `--httpd-port` 启动时创建；你自己 `new HttpServer` 只会端口冲突。
 * **你自己的线程必须是 daemon，或者退出时收干净**：JVM 只有在所有非 daemon 线程结束后才会退出，
   漏一个，Minecraft 的 post-main 看门狗 15 秒后就会写一份 `Client shutdown from post-main` 崩溃报告并
   `System.exit(-8)`。provider 只负责自己那个 `HTTP-Dispatcher`，**不会**替你收尾，也**不会**用
@@ -247,9 +281,11 @@ String body = result.get(3, TimeUnit.SECONDS);       // HTTP 线程阻塞等待
 LOG4J_API=$(ls ~/.minecraft/libraries/org/apache/logging/log4j/log4j-api/*/log4j-api-*.jar | head -1)
 
 javac --release 25 -encoding UTF-8 -cp "$LOG4J_API" -d /tmp/httpd-verify \
-  src/main/java/com/example/httpd/{HttpdProvider,PathHandler}.java tools/VerifyProvider.java
-java -cp "/tmp/httpd-verify:$LOG4J_API" VerifyProvider          # 自检，全过才退 0
+  src/main/java/com/example/httpd/{HttpdProvider,PathHandler,LaunchOptions}.java tools/VerifyProvider.java tools/VerifyLifecycle.java tools/VerifyTitleRefresh.java
+java -cp "/tmp/httpd-verify:$LOG4J_API" com.example.httpd.VerifyTitleRefresh  # 仅实际监听端口变化时通知刷新标题
+java -cp "/tmp/httpd-verify:$LOG4J_API" VerifyProvider          # 自检路由/索引，注册后需显式 start，全过才退 0
 java -cp "/tmp/httpd-verify:$LOG4J_API" VerifyProvider --serve  # 保持服务，手动 curl
+java -cp "/tmp/httpd-verify:$LOG4J_API" VerifyLifecycle         # 启停、换端口回滚、登记保留、--httpd-port 解析
 ```
 
 退出时的线程语义（谁负责收谁的线程、以及"不掩盖别人"意味着什么）也能脱离游戏验证，
@@ -285,8 +321,8 @@ pool 就是：`new ThreadPoolExecutor(4, MAX, 60s, new SynchronousQueue<>())`，
   `httpd-http` 线程池也是 daemon；唯一非 daemon 的自家线程就是那个 `HTTP-Dispatcher`，而它会被
   `stop()` 收掉。`ProviderThreads` 就是用来核对这一点的（见下）。
 
-1.0.1 起的一处细节仍然保留：退出处理在 `HttpdProvider.start()` **之前**安装，端口被占用（第二个游戏
-实例）时也照常生效——`HttpdProvider::stop` 是幂等的，本模组没起服务时 teardown 什么也不做。
+1.0.1 起的一处细节仍然保留：退出处理在服务启动**之前**安装，未开始监听或端口被占用时也照常生效——
+`HttpdProvider::stop` 是幂等的，本模组没起服务时 teardown 什么也不做。
 
 不需要启动客户端也能验证（`tools/VerifyExit.java` 查线程面，`tools/VerifyExitWatcher.java` 用桩
 `Minecraft` 跑真的 `ClientExitWatcher`）：
@@ -326,24 +362,27 @@ MARK still alive after 3 s - the JVM was not ended for us          ← 没有强
 构建仍以 26.3 为编译目标，生成的 jar 同时支持 26.2 和 26.3。
 
 ```bash
-./gradlew build      # 产物: build/libs/httpdprovider-1.2.2.jar
+./gradlew build      # 产物: build/libs/httpdprovider-1.4.0.jar
 ```
 
 把 jar 放进 `.minecraft/mods/`，再放上要用的模组（mcctl / AdvancedInfoFetcher / Craft Command）。
-启动后日志里会有：
+**不传参数**启动时日志是下面这样，`3420` 不会被绑定；进游戏后在选项 → `MineAgent...` 里手动开始：
 
 ```
-[00:20:14] [Render thread/INFO]: MGHttpdProvider listening on http://127.0.0.1:3420
-[00:20:14] [Render thread/INFO]: registered /aif (AdvancedInfoFetcher — 只读状态 (坐标/背包/聊天/声音/世界))
-[00:20:14] [Render thread/INFO]: registered /ctl (mcctl — 客户端远程控制 (按键/鼠标/视角/截图/Baritone))
-[00:20:14] [Render thread/INFO]: registered /op (Craft Command — 客户端容器操作 (合成/背包/熔炉/箱子/转向))
-[00:20:18] [Render thread/INFO]: window title now carries the " - 3420" suffix
+[00:20:14] [Render thread/INFO]: registered /aif (AdvancedInfoFetcher — 只读状态 (坐标/背包/聊天/声音/世界)) - not listening yet
+[00:20:14] [Render thread/INFO]: registered /ctl (mcctl — 客户端远程控制 (按键/鼠标/视角/截图/Baritone)) - not listening yet
+[00:20:14] [Render thread/INFO]: MGHttpdProvider is not listening at startup; use Options > MineAgent or --httpd-port=<port>
 ```
 
-最后一行是 1.1.0 加的；1.2.1 起不再读原生窗口标题，只记录后缀已经应用。
+**带 `--httpd-port=4050`** 启动时则会自动监听并更新标题：
 
-恢复双版本支持后，在与其余模组同装的隔离集成测试中，Minecraft 26.2 与 26.3 的窗口标题都带上了
-` - 3420`，`GET /` 索引及 `/aif`、`/bt`、`/ctl`、`/evt`、`/ka`、`/op` 的注册均正常。
+```
+[00:20:14] [Render thread/INFO]: MGHttpdProvider listening on http://127.0.0.1:4050
+[00:20:15] [Render thread/INFO]: window title now carries the " - 4050" suffix
+```
+
+在界面里点「开始监听」同样会记 `MGHttpdProvider listening on http://127.0.0.1:<port>` 并让标题带上后缀；
+停止监听记 `MGHttpdProvider stopped listening on http://127.0.0.1:<port>`，标题恢复原样。1.2.1 起不再读原生窗口标题，只记录后缀已经应用。
 
 ### 日志去哪了
 
@@ -365,17 +404,24 @@ mcctl、AdvancedInfoFetcher 和 Craft Command 都通过 `fabric.mod.json` 的 `d
 
 ```
 src/main/java/com/example/httpd/
-  HttpdProviderMod.java   Fabric 客户端入口, 启动服务 + 装上退出处理 (+ 窗口标题后缀)
-  HttpdProvider.java      服务 / 前缀路由 / GET / 索引 / 注册 API / isRunning()
+  HttpdProviderMod.java   Fabric 客户端入口, 装退出处理 / 解析 --httpd-port 并按需自动监听
+  HttpdProvider.java      服务 / 动态端口 / 启停与换端口 / 前缀路由 / GET / 索引 / 登记 API
+  LaunchOptions.java      --httpd-port 参数解析 (不依赖 Minecraft)
+  MineAgentScreen.java    共享设置主页与分页导航
+  MineAgentSettings.java  模组设置页注册 API
+  HttpSettingsScreen.java HTTP 服务状态、端口与启停
   PathHandler.java        模组实现的接口 (exchange, 去掉前缀的子路径)
   ClientExitWatcher.java  守候渲染线程, 客户端退出后停掉自己的服务 (不结束 JVM, 不掩盖别人的线程)
   ProviderThreads.java    核对"还活着的非 daemon 线程里有没有自己的" (无 Minecraft 依赖)
   WindowTitle.java        窗口标题后缀 (只经 Window#setTitle, 后端无关) + 启动后刷一次标题
-  mixin/WindowTitleMixin.java  Window#setTitle 的参数改写 (标题每次变化都带上后缀)
+  mixin/WindowTitleMixin.java  Window#setTitle 的参数改写 (标题每次变化都带上当前端口后缀)
+  mixin/OnlineOptionsScreenMixin.java  在「在线选项」列表末尾加 MineAgent... 按钮
+  mixin/WorldOptionsScreenMixin.java   26.2 单人世界的「世界选项」入口
 src/main/resources/
   fabric.mod.json         模组元数据 (entrypoints / mixins / depends)
-  httpdprovider.mixins.json   Mixin 配置 (client 侧 WindowTitleMixin)
+  httpdprovider.mixins.json   Mixin 配置 (client 侧 WindowTitleMixin / OnlineOptionsScreenMixin)
 tools/VerifyProvider.java 脱离游戏自检路由/索引/前缀边界/no-store (--serve 可手动 curl)
+tools/VerifyLifecycle.java 脱离游戏验证手动启停、换端口回滚、登记保留和 --httpd-port 解析
 tools/VerifyExit.java     脱离游戏验证线程面 (JDK dispatcher / daemon 池 / stop() / ProviderThreads)
 tools/VerifyExitWatcher.java  用桩 Minecraft 跑真的 ClientExitWatcher (clean | foreign)
 tools/stub/net/minecraft/client/Minecraft.java  仅测试用的 Minecraft 桩, 不进 jar
@@ -388,7 +434,7 @@ LOG4J_API=$(ls ~/.minecraft/libraries/org/apache/logging/log4j/log4j-api/*/log4j
 
 javac --release 25 -encoding UTF-8 -cp "$LOG4J_API" -d /tmp/httpd-verify \
   src/main/java/com/example/httpd/{HttpdProvider,PathHandler}.java tools/VerifyProvider.java
-java -cp "/tmp/httpd-verify:$LOG4J_API" VerifyProvider          # 自检路由/索引/前缀边界/no-store
+java -cp "/tmp/httpd-verify:$LOG4J_API" VerifyProvider          # 自检路由/索引/前缀边界/no-store（先显式 start）
 java -cp "/tmp/httpd-verify:$LOG4J_API" VerifyProvider --serve  # 保持服务，手动 curl
 curl http://127.0.0.1:3420/           # 索引
 curl http://127.0.0.1:3420/one/echo   # 前缀分发
@@ -409,11 +455,13 @@ java -cp "/tmp/httpd-verify:$LOG4J_API" VerifyExitWatcher foreign
 
 ## 安全说明
 
-服务只绑定 `127.0.0.1`，仅本机可访问；没有鉴权（本机任何时候都能控制游戏），
-如果不需要请删除模组或关闭游戏。
+服务只绑定 `127.0.0.1`，没有鉴权。1.3.0 起默认不监听；监听期间，本机其他进程也能调用已注册的游戏控制接口。不使用时请在 MineAgent 界面点「停止监听」。
 
 ## 版本
 
+* **1.4.0** — 开放 MineAgent 共享设置主页，新增 `MineAgentSettings.register`；原监听控制移入「HTTP 服务」子页。
+
+* **1.3.0** — 默认不自动监听：`register` 只登记，`HttpdProviderMod` 启动时不读取端口配置；「在线选项」列表新增 `MineAgent...` 按钮和独立页面，未监听时点「开始监听」要求输入一次端口，监听中只有「停止监听」，端口和监听状态都不持久化；新增游戏启动参数 `--httpd-port 4000` / `--httpd-port=4000`，合法时本次启动自动监听且不写配置。窗口标题改用实际监听端口并随启停刷新；`GET /` 和 `HttpdProvider.listeningPort()` 反映实际端口，`PORT` 保留为默认值。新增脱离游戏的 `tools/VerifyLifecycle.java`。
 * **1.2.2** — 重新验证并记录 Minecraft 26.2 / 26.3 同装集成结果；行为与依赖范围不变。
 * **1.2.1** — 26.3 兼容：标题后缀只依赖 `Window#setTitle`，不再读取原生窗口标题（26.2 是 GLFW，26.3 是 SDL），
   因而同一个 jar 在 26.2 / 26.3 都能加载；`minecraft` 依赖放宽到 `>=26.2 <26.4`。

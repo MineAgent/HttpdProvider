@@ -4,14 +4,21 @@
 package com.example.httpd;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 /**
- * Client entrypoint: brings up the shared HTTP server and arms the exit watcher.
+ * Client entrypoint: arms the exit watcher and starts listening at startup only when
+ * {@code --httpd-port} was passed on the launch command line.
  *
- * <p>The server itself starts lazily from {@link HttpdProvider#register}, so this entrypoint may
- * run before or after the mods that register on it.</p>
+ * <p>Without that argument the server stays stopped; the player starts it from Options > Online
+ * Options > MineAgent. The port is chosen for that run only and is never persisted. Mods may
+ * register before or after this entrypoint runs.</p>
  */
 public class HttpdProviderMod implements ClientModInitializer {
+	private static final Logger LOG = LogManager.getLogger("httpd");
+
 	@Override
 	public void onInitializeClient() {
 		// HttpServer's "HTTP-Dispatcher" thread is not a daemon, and the JVM only exits once every
@@ -30,13 +37,20 @@ public class HttpdProviderMod implements ClientModInitializer {
 		// Also tear down on a real JVM shutdown (crash, SIGTERM, System.exit elsewhere, ...).
 		Runtime.getRuntime().addShutdownHook(new Thread(HttpdProvider::stop, "httpd-shutdown"));
 
-		// Start last: when the port is taken, start() logs a SEVERE line and the mods registering
-		// afterwards simply stay unregistered - the game keeps running and still exits cleanly.
-		if (HttpdProvider.start()) {
-			// Say which port this instance is serving from the window title. Only when the server
-			// really came up: a second instance must not claim 3420. The suffix is then kept on
-			// every later title update by WindowTitleMixin.
-			WindowTitle.refresh();
+		// Listening is always an explicit action, either from the MineAgent screen or from the
+		// --httpd-port launch argument below. No port is loaded from disk.
+		HttpdProvider.setTitleRefresh(WindowTitle::refresh);
+		LaunchOptions.PortArgument requested = LaunchOptions.parsePort(
+				FabricLoader.getInstance().getLaunchArguments(false));
+		if (!requested.present()) {
+			LOG.info("MGHttpdProvider is not listening at startup; use Options > MineAgent or "
+					+ LaunchOptions.PORT_FLAG + "=<port>");
+			return;
 		}
+		if (requested.error() != null) {
+			LOG.warn("ignoring launch argument: " + requested.error());
+			return;
+		}
+		HttpdProvider.start(requested.port());
 	}
 }

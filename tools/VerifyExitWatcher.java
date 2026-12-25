@@ -54,7 +54,7 @@ public final class VerifyExitWatcher {
 					}
 				});
 
-		if (!HttpdProvider.isRunning()) {
+		if (!HttpdProvider.start() || !HttpdProvider.isRunning()) {
 			System.out.println("SETUP FAILED: could not bind 127.0.0.1:3420 - is a client running?");
 			System.exit(2);
 		}

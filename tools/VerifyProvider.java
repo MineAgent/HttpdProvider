@@ -19,6 +19,7 @@ import java.util.List;
  * about dispatch:
  *
  * <ol>
+ *   <li>registration alone does not start the server; an explicit start mounts everything;</li>
  *   <li>{@code /one}, {@code /one/} and everything below arrive as {@code "/"} and {@code "/echo"};</li>
  *   <li>a sibling path like {@code /oneside} is <em>not</em> handed to {@code /one}. The JDK matches
  *       contexts by raw string prefix, so without an explicit guard {@code /aifinfo} answers exactly
@@ -56,8 +57,15 @@ public final class VerifyProvider {
 				new HttpdProvider.Endpoint("GET", "/two/widgets", "list of widgets")),
 				(exchange, path) -> text(exchange, "two -> " + path + "\n"));
 
+		check("register() alone does not start the server",
+				!HttpdProvider.isRunning() && HttpdProvider.listeningPort() == -1);
+		check("explicit start() listens on the selected port",
+				HttpdProvider.start() && HttpdProvider.isRunning()
+						&& HttpdProvider.listeningPort() == HttpdProvider.port());
+		String base = "http://" + HttpdProvider.HOST + ":" + HttpdProvider.listeningPort();
+
 		if (List.of(args).contains("--serve")) {
-			System.out.println("READY - http://" + HttpdProvider.HOST + ":" + HttpdProvider.PORT);
+			System.out.println("READY - " + base);
 			Thread.sleep(Long.MAX_VALUE);
 		}
 
@@ -91,8 +99,9 @@ public final class VerifyProvider {
 				status("/nosuchprefix") == 404 && body("/nosuchprefix").contains("/one"));
 
 		System.out.println(failures == 0
-				? "ROUTING TESTS: all passed — prefixes are matched on path boundaries, every response"
-						+ " is no-store, and the index lists what is mounted"
+				? "ROUTING TESTS: all passed — registration waits for an explicit start, prefixes are"
+						+ " matched on path boundaries, every response is no-store, and the index lists"
+						+ " what is mounted"
 				: "ROUTING TESTS: " + failures + " FAILED");
 
 		HttpdProvider.stop();
@@ -111,7 +120,7 @@ public final class VerifyProvider {
 
 	private static HttpResponse<String> get(String path) throws Exception {
 		return CLIENT.send(HttpRequest.newBuilder(URI.create(
-						"http://" + HttpdProvider.HOST + ":" + HttpdProvider.PORT + path)).GET().build(),
+						"http://" + HttpdProvider.HOST + ":" + HttpdProvider.listeningPort() + path)).GET().build(),
 				HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
 	}
 
